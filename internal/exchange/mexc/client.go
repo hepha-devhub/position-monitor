@@ -30,13 +30,46 @@ type Client struct {
 	apiSecret string
 	client    *http.Client
 	connected atomic.Bool
+	specs     specCache // 선물 계약 규격 (계약 수 ↔ 코인 수량 변환)
 }
 
 func NewClient(apiKey, apiSecret string) *Client {
-	return &Client{
+	c := &Client{
 		apiKey: apiKey, apiSecret: apiSecret,
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
+	c.specs.fetch = func(ctx context.Context) (map[string]contractSpec, error) {
+		body, err := c.publicRequest(FuturesBaseURL, "/api/v1/contract/detail")
+		if err != nil {
+			return nil, fmt.Errorf("MEXC 계약 정보 조회 실패: %w", err)
+		}
+		return parseContractSpecs(body)
+	}
+	return c
+}
+
+// fairPrices 전 계약의 마크(공정) 가격. open_positions 응답에는 마크가격이 없어 티커에서 보충한다.
+func (c *Client) fairPrices() (map[string]float64, error) {
+	body, err := c.publicRequest(FuturesBaseURL, "/api/v1/contract/ticker")
+	if err != nil {
+		return nil, err
+	}
+	var resp struct {
+		Data []struct {
+			Symbol    string  `json:"symbol"`
+			FairPrice float64 `json:"fairPrice"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(resp.Data))
+	for _, d := range resp.Data {
+		if d.FairPrice > 0 {
+			out[d.Symbol] = d.FairPrice
+		}
+	}
+	return out, nil
 }
 
 func (c *Client) Connect(ctx context.Context) error {
@@ -366,16 +399,21 @@ func (c *Client) GetFuturesOrderbook(ctx context.Context, symbol string) (*excha
 	if !apiResp.Success {
 		return nil, fmt.Errorf("MEXC 선물 오더북 조회 실패")
 	}
+	// 호가 수량은 계약 수 → 코인 수량. 규격을 모르면 잘못된 수량으로 청산 계획을 세우므로 에러.
+	spec, err := c.specs.get(ctx, symbol)
+	if err != nil {
+		return nil, err
+	}
 	ob := &exchange.Orderbook{Symbol: symbol, Timestamp: time.Now()}
 	ob.UpdatedAt = time.Now()
 	for _, bid := range apiResp.Data.Bids {
 		if len(bid) >= 2 {
-			ob.Bids = append(ob.Bids, exchange.OrderbookEntry{Price: bid[0], Quantity: bid[1]})
+			ob.Bids = append(ob.Bids, exchange.OrderbookEntry{Price: bid[0], Quantity: spec.contractsToCoins(bid[1])})
 		}
 	}
 	for _, ask := range apiResp.Data.Asks {
 		if len(ask) >= 2 {
-			ob.Asks = append(ob.Asks, exchange.OrderbookEntry{Price: ask[0], Quantity: ask[1]})
+			ob.Asks = append(ob.Asks, exchange.OrderbookEntry{Price: ask[0], Quantity: spec.contractsToCoins(ask[1])})
 		}
 	}
 	return ob, nil
@@ -420,8 +458,18 @@ func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderReque
 		}
 	}
 
+	// req.Amount 는 코인 수량. MEXC 는 계약 수를 받으므로 변환 (주문 단위로 내림, 최소 미만이면 에러).
+	spec, err := c.specs.get(ctx, req.Symbol)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+	contracts, err := spec.coinsToContracts(req.Amount)
+	if err != nil {
+		return &exchange.OrderResult{Success: false, Message: err.Error()}, err
+	}
+
 	orderReq := map[string]interface{}{
-		"symbol": req.Symbol, "side": side, "openType": openType, "vol": req.Amount,
+		"symbol": req.Symbol, "side": side, "openType": openType, "vol": contracts,
 	}
 	if req.OrderType == exchange.OrderTypeMarket {
 		orderReq["type"] = 5
@@ -442,7 +490,7 @@ func (c *Client) PlaceFuturesOrder(ctx context.Context, req *exchange.OrderReque
 	}
 	return &exchange.OrderResult{
 		Success: true, OrderID: strings.Trim(orderId, "\""), Symbol: req.Symbol,
-		Side: req.Side, Amount: req.Amount, Price: req.Price, Status: "open",
+		Side: req.Side, Amount: spec.contractsToCoins(contracts), Price: req.Price, Status: "open",
 	}, nil
 }
 
@@ -453,29 +501,24 @@ func (c *Client) GetPosition(ctx context.Context, symbol string) (*exchange.Posi
 	if err != nil {
 		return nil, err
 	}
-	var positions []struct {
-		Symbol        string  `json:"symbol"`
-		HoldVol       float64 `json:"holdVol"`
-		OpenAvgPrice  float64 `json:"openAvgPrice"`
-		MarkPrice     float64 `json:"fairPrice"`
-		UnrealisedPnl float64 `json:"unrealisedPnl"`
-		Leverage      int     `json:"leverage"`
-		PositionType  int     `json:"positionType"`
-	}
+	var positions []mexcOpenPosition
 	if err := json.Unmarshal(data, &positions); err != nil {
 		return nil, err
 	}
 	for _, p := range positions {
 		if p.Symbol == symbol && p.HoldVol > 0 {
-			side := "long"
-			if p.PositionType == 2 {
-				side = "short"
+			// holdVol 은 계약 수 → 코인 수량. 규격을 모르면 틀린 수량을 내보내지 않고 에러.
+			spec, err := c.specs.get(ctx, p.Symbol)
+			if err != nil {
+				return nil, err
 			}
-			return &exchange.Position{
-				Symbol: p.Symbol, Side: side, Size: p.HoldVol,
-				EntryPrice: p.OpenAvgPrice, MarkPrice: p.MarkPrice,
-				UnrealizedPL: p.UnrealisedPnl, Leverage: p.Leverage,
-			}, nil
+			mark := p.MarkPrice
+			if mark <= 0 {
+				if fp, err := c.fairPrices(); err == nil {
+					mark = fp[p.Symbol]
+				}
+			}
+			return p.toPosition(spec, mark), nil
 		}
 	}
 	return &exchange.Position{Symbol: symbol}, nil
@@ -486,38 +529,76 @@ func (c *Client) GetAllPositions(ctx context.Context) ([]*exchange.Position, err
 	if err != nil {
 		return nil, err
 	}
-	var positions []struct {
-		Symbol        string  `json:"symbol"`
-		HoldVol       float64 `json:"holdVol"`
-		OpenAvgPrice  float64 `json:"openAvgPrice"`
-		MarkPrice     float64 `json:"fairPrice"`
-		UnrealisedPnl float64 `json:"unrealisedPnl"`
-		Leverage      int     `json:"leverage"`
-		PositionType  int     `json:"positionType"`
-	}
+	var positions []mexcOpenPosition
 	if err := json.Unmarshal(data, &positions); err != nil {
 		return nil, err
 	}
 	var result []*exchange.Position
+	var fair map[string]float64 // 마크가격이 빈 포지션이 있을 때만 한 번 조회
 	for _, p := range positions {
 		if p.HoldVol <= 0 {
 			continue
 		}
-		side := "long"
-		if p.PositionType == 2 {
-			side = "short"
+		// holdVol 은 계약 수 → 코인 수량. 규격을 모르면 틀린 수량을 내보내지 않고 조회 전체를 에러로 돌려준다
+		// (호출자가 이 거래소를 "조회 실패" 로 다룬다).
+		spec, err := c.specs.get(ctx, p.Symbol)
+		if err != nil {
+			return nil, err
 		}
-		result = append(result, &exchange.Position{
-			Symbol:       p.Symbol,
-			Side:         side,
-			Size:         p.HoldVol,
-			EntryPrice:   p.OpenAvgPrice,
-			MarkPrice:    p.MarkPrice,
-			UnrealizedPL: p.UnrealisedPnl,
-			Leverage:     p.Leverage,
-		})
+		mark := p.MarkPrice
+		if mark <= 0 {
+			if fair == nil {
+				if fair, err = c.fairPrices(); err != nil {
+					fair = map[string]float64{} // 마크가격은 보조 정보 — 실패해도 포지션은 내보낸다
+				}
+			}
+			mark = fair[p.Symbol]
+		}
+		result = append(result, p.toPosition(spec, mark))
 	}
 	return result, nil
+}
+
+// mexcOpenPosition open_positions 응답 한 건. 손익 필드명은 `unRealizedPnl` (R 대문자) 이다 —
+// `unrealisedPnl` 로 읽으면 항상 0 이 된다. 마크가격(fairPrice)은 응답에 없어 티커에서 보충한다.
+type mexcOpenPosition struct {
+	Symbol         string   `json:"symbol"`
+	HoldVol        float64  `json:"holdVol"`
+	OpenAvgPrice   float64  `json:"openAvgPrice"`
+	MarkPrice      float64  `json:"fairPrice"`
+	UnrealizedPnl  *float64 `json:"unRealizedPnl"`
+	LiquidatePrice float64  `json:"liquidatePrice"`
+	Leverage       int      `json:"leverage"`
+	PositionType   int      `json:"positionType"`
+}
+
+// toPosition 계약 수 포지션을 코인 수량 Position 으로 변환한다. 손익 필드가 없으면 마크가격으로 직접 계산한다.
+func (p mexcOpenPosition) toPosition(spec contractSpec, mark float64) *exchange.Position {
+	side := "long"
+	if p.PositionType == 2 {
+		side = "short"
+	}
+	size := spec.contractsToCoins(p.HoldVol)
+	pnl := 0.0
+	switch {
+	case p.UnrealizedPnl != nil:
+		pnl = *p.UnrealizedPnl
+	case mark > 0 && p.OpenAvgPrice > 0:
+		pnl = (mark - p.OpenAvgPrice) * size
+		if side == "short" {
+			pnl = -pnl
+		}
+	}
+	pos := &exchange.Position{
+		Symbol: p.Symbol, Side: side, Size: size,
+		EntryPrice: p.OpenAvgPrice, MarkPrice: mark,
+		UnrealizedPL: pnl, Leverage: p.Leverage,
+	}
+	if p.LiquidatePrice > 0 {
+		liq := p.LiquidatePrice
+		pos.LiquidationPrice = &liq
+	}
+	return pos
 }
 
 func (c *Client) GetAllSpotBalances(ctx context.Context) (map[string]*exchange.Balance, error) {

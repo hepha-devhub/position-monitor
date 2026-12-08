@@ -54,6 +54,9 @@ type App struct {
 
 	// Wave G2: 분할청산 작업 등록/상태/제어
 	taskManager *services.TaskManager
+
+	// 현물-선물 갭 감지 (arbitrage.enabled 일 때만 non-nil)
+	arbScanner *services.ArbitrageScanner
 }
 
 // NewApp creates a new App application struct
@@ -233,6 +236,17 @@ func (a *App) startup(ctx context.Context) {
 	// TelegramNotifier 초기화 — 마스터 스위치를 시작 시점부터 반영 (생성자가 실효 상태/사유를 로그)
 	a.notifier = notify.NewTelegramNotifier(cfg.Telegram.BotToken, cfg.Telegram.ChatID, cfg.Telegram.Enabled, zlog)
 
+	// 텔레그램 명령 수신 (/hedge → 헷지 목록 + 코인별 상세). 설정된 chat_id 에서 온 입력만 처리
+	hedgeBot := services.NewHedgeBotHandler(a.posCache)
+	arbBot := services.NewArbitrageBotHandler(func() *services.ArbitrageScanner { return a.arbScanner }) // /arb → 차익 갭 현황
+	a.notifier.SetBotCommands(ctx, services.BotCommandMenu)
+	a.notifier.StartBot(ctx, func(input string) notify.BotReply {
+		if r := arbBot(input); r.HTML != "" {
+			return r
+		}
+		return hedgeBot(input)
+	})
+
 	// CloseService 에 notifier + config 주입 (rollback 알림 + 병렬 파라미터용)
 	if a.closeSvc != nil {
 		a.closeSvc.SetNotifier(a.notifier)
@@ -331,6 +345,49 @@ func (a *App) startup(ctx context.Context) {
 		a.closeSvc.SetGapCalculator(a.gapCalc)
 		a.closeSvc.SetTaskManager(a.taskManager)
 	}
+
+	// 현물-선물 갭 감지 (opt-in: config.yaml 의 arbitrage.enabled). WS Manager 시작 이후에 구독을 건다.
+	if cfg.Arbitrage.Enabled {
+		a.startArbitrageScanner(ctx)
+	}
+}
+
+// startArbitrageScanner 연결된 거래소만으로 현물×선물 조합을 구성해 갭 스캐너를 시작한다.
+func (a *App) startArbitrageScanner(ctx context.Context) {
+	domestic := map[string]bool{}
+	var spotExs, futExs []string
+	for _, name := range []string{"upbit", "bithumb"} {
+		if _, ok := a.exchangeMgr.GetDomesticExchange(name); ok {
+			spotExs = append(spotExs, name)
+			domestic[name] = true
+		}
+	}
+	for _, name := range []string{"binance", "bybit", "okx", "gate", "bitget"} { // Public WS 클라이언트가 있는 해외 거래소
+		if _, ok := a.exchangeMgr.GetOverseasExchange(name); ok {
+			spotExs = append(spotExs, name)
+			futExs = append(futExs, name)
+		}
+	}
+	if len(spotExs) == 0 || len(futExs) == 0 {
+		a.logger.Warn("arbitrage scanner not started: need at least one spot and one futures exchange connected")
+		return
+	}
+
+	var n interface{ SendAsync(string) }
+	if a.notifier != nil {
+		n = a.notifier
+	}
+	a.arbScanner = services.NewArbitrageScanner(a.cfg.Arbitrage, a.wsManager, a.rateManager, n, spotExs, futExs, domestic, logger.ZeroLogger())
+	a.arbScanner.Start(ctx)
+	a.logger.Info("arbitrage scanner started", "spot", spotExs, "futures", futExs, "topN", a.cfg.Arbitrage.TopN, "minGapPct", a.cfg.Arbitrage.MinGapPct)
+}
+
+// GetArbitrageOpportunities 현재 임계값 이상인 현물-선물 갭 목록 (갭 큰 순). 스캐너가 꺼져 있으면 빈 목록.
+func (a *App) GetArbitrageOpportunities() []gap.Opportunity {
+	if a.arbScanner == nil {
+		return []gap.Opportunity{}
+	}
+	return a.arbScanner.Opportunities()
 }
 
 // shutdown is called when the app is closing
@@ -374,6 +431,16 @@ func (a *App) GetHedgedPositions() (*services.HedgedPositionsResponse, error) {
 	}
 	resp := a.posCache.Get(context.Background())
 	return &resp, nil
+}
+
+// GetFailureLogs API 호출 실패 등 WARN 이상 로그 (최근 발생 순, 같은 실패는 횟수로 묶임)
+func (a *App) GetFailureLogs() []logger.FailureEntry {
+	return logger.GetFailures()
+}
+
+// ClearFailureLogs 실패 로그 비우기
+func (a *App) ClearFailureLogs() {
+	logger.ClearFailures()
 }
 
 // RefreshHedgedPositions 헷지 포지션 강제 새로고침 (프론트엔드용)
